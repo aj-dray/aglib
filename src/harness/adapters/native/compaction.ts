@@ -21,8 +21,12 @@ export function estimateTokens(messages: readonly Message[]): number {
   }, 0);
 }
 
-/** Recent context measured in tokens, with every tool batch kept on one side. */
-export function compactionCut(entries: readonly Stored[], keepTokens = 20_000): number | undefined {
+/**
+ * Recent context measured in tokens, with every tool batch kept on one side.
+ * `maxFold` stops the cut early, at the first safe place past that many tokens,
+ * for a backlog too long to summarize in one request.
+ */
+export function compactionCut(entries: readonly Stored[], keepTokens = 20_000, maxFold = Infinity): number | undefined {
   const folded = foldedThrough(entries);
   const active = entries.filter(entry => entry.seq > folded && entry.type !== "summary");
   const tokens = active.map(entry => {
@@ -34,8 +38,9 @@ export function compactionCut(entries: readonly Stored[], keepTokens = 20_000): 
       default: return 0;
     }
   });
-  const target = tokens.reduce((sum, count) => sum + count, 0) - keepTokens;
-  if (target <= 0) return;
+  const whole = tokens.reduce((sum, count) => sum + count, 0) - keepTokens;
+  if (whole <= 0) return;
+  const target = Math.min(whole, maxFold);
   // A text checkpoint cannot describe media the agent has not seen yet: results of its latest
   // batch, or input that arrived after its last turn. Keep them, and the batch that asked for them,
   // even when that exceeds the retention target.
@@ -156,22 +161,34 @@ export async function summarize(input: {
   return err({ code: "failed", message: `Compaction twice produced no checkpoint starting \`${marker}\`; the original history is unchanged.`, retryable: false });
 }
 
-/** Compact before native model calls. A failed summary ends the run with its provider error. */
+/**
+ * Compact before a run and before each native model call. A failed summary ends the run with its
+ * provider error.
+ *
+ * A harness that owns its loop exposes no model boundary, so its log is folded when a run starts:
+ * what it would hand a new vendor session stays inside the budget. There the provider's usage is
+ * the vendor's own context, not this projection, so the size is estimated.
+ *
+ * A backlog longer than one request can hold is folded in parts, oldest first, each part's
+ * checkpoint committed before the next is written, so an interrupted fold keeps what it finished.
+ */
 export function createCompactionHook(options: {
   model: Model;
   maxInputTokens: number;
   /** What the checkpoint must preserve; the posing and the marker stay the hook's. */
   prompt?: string;
 }): LifecycleHook {
-  return {
-    name: "compaction",
-    async beforeModel(context) {
-      if (inputTokens(context) <= options.maxInputTokens) return;
+  const schemaTokens = (context: HarnessContext) => JSON.stringify(context.tools?.list() ?? []).length / 4;
+  const compact = async (context: HarnessContext, measure: (context: HarnessContext) => number) => {
+    const keep = Math.min(20_000, options.maxInputTokens * 0.4);
+    while (measure(context) > options.maxInputTokens) {
       const entries = context.entries();
-      const cut = compactionCut(entries, Math.min(20_000, options.maxInputTokens * 0.4));
+      // The request also carries the previous checkpoint and the posing.
+      const cut = compactionCut(entries, keep, options.maxInputTokens * 0.8);
       if (cut === undefined || cut <= foldedThrough(entries)) {
         return { code: "context-overflow", message: "Context exceeds the compaction budget with no safe prefix to fold.", retryable: false };
       }
+      const last = cut === compactionCut(entries, keep);
       const startedAt = new Date().toISOString();
       const summary = await summarize({
         model: options.model,
@@ -193,10 +210,20 @@ export function createCompactionHook(options: {
         entries: [...entries, { ...checkpoint, seq: (entries.at(-1)?.seq ?? 0) + 1, at: "" }],
       });
       const after = estimateTokens(projected);
-      if (after >= estimateTokens(context.history()) || after + JSON.stringify(context.tools?.list() ?? []).length / 4 > options.maxInputTokens) {
+      if (after >= estimateTokens(context.history()) || (last && after + schemaTokens(context) > options.maxInputTokens)) {
         return { code: "context-overflow", message: "Compaction could not reduce context below its budget; the original history is unchanged.", retryable: false };
       }
       await context.commit([checkpoint]);
+    }
+    return;
+  };
+  return {
+    name: "compaction",
+    async beforeRun(context) {
+      const failure = await compact(context, current => estimateTokens(current.history()) + schemaTokens(current));
+      // A cancelled fold is a cancelled run, which the run reports itself.
+      if (failure && !context.signal.aborted) throw Error(failure.message);
     },
+    beforeModel: context => compact(context, inputTokens),
   };
 }

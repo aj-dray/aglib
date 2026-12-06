@@ -329,3 +329,50 @@ test.each([
   // Folded through the old evidence, never through the media or the turn that asked for it.
   expect(compactionCut(entries, 1_000)).toBe(cut);
 });
+
+test("a backlog longer than one request folds in parts, each inside the budget, oldest first", async () => {
+  const turns = Array.from({ length: 12 }, (_, turn): Entry[] => [
+    { type: "run.started", runId: `r${turn}`, input: `question ${turn}` },
+    { type: "assistant", runId: `r${turn}`, content: `answer ${turn} ${"evidence ".repeat(120)}` },
+  ]).flat();
+  const captured = recording(createFakeModel(Array.from({ length: 12 }, (_, part) => ({ text: checkpoint(`part ${part}`) }))));
+  const context = contextFor(log(...turns, { type: "run.started", runId: "r", input: "the newest question" }));
+  await createCompactionHook({ maxInputTokens: 1_000, model: captured.model }).beforeRun!(context);
+
+  expect(captured.requests.length).toBeGreaterThan(2);
+  for (const request of captured.requests) expect(JSON.stringify(request.messages).length / 4).toBeLessThan(1_500);
+  // Each part's request carries the checkpoint before it, so nothing folded is lost between parts.
+  expect(String(captured.requests[1]!.messages[1]!.content)).toContain("part 0");
+  expect(String(captured.requests[0]!.messages[1]!.content)).toContain("question 0");
+  expect(String(captured.requests[1]!.messages[1]!.content)).not.toContain("question 0");
+  const summaries = context.entries().filter(entry => entry.type === "summary");
+  expect(summaries).toHaveLength(captured.requests.length);
+  expect(summaries.map(entry => entry.replaces)).toEqual([...summaries.map(entry => entry.replaces)].sort((a, b) => a - b));
+  const history = context.history();
+  expect(JSON.stringify(history).length / 4).toBeLessThan(1_000);
+  expect(history.at(-1)!.content).toBe("the newest question");
+});
+
+test("a fold that fails part way keeps the parts it finished and fails the run", async () => {
+  const turns = Array.from({ length: 12 }, (_, turn): Entry[] => [
+    { type: "run.started", runId: `r${turn}`, input: `question ${turn}` },
+    { type: "assistant", runId: `r${turn}`, content: `answer ${turn} ${"evidence ".repeat(120)}` },
+  ]).flat();
+  const context = contextFor(log(...turns, { type: "run.started", runId: "r", input: "the newest question" }));
+  const model = createFakeModel([{ text: checkpoint("part 0") }, { text: "I will continue the task." }, { text: "Still continuing." }]);
+  expect(createCompactionHook({ maxInputTokens: 1_000, model }).beforeRun!(context)).rejects.toThrow("no checkpoint");
+  await Promise.resolve();
+  expect(context.entries().filter(entry => entry.type === "summary")).toHaveLength(1);
+});
+
+test("a fold cancelled with its run does not turn the cancellation into a failure", async () => {
+  const controller = new AbortController();
+  const context = { ...contextFor(log(
+    { type: "run.started", runId: "r0", input: "question" },
+    { type: "assistant", runId: "r0", content: "evidence ".repeat(1_000) },
+    { type: "run.started", runId: "r", input: "the newest question" },
+  )), signal: controller.signal };
+  const model: Model = { id: "cancelled", async *generate() { controller.abort(); return { ok: false as const, error: { code: "cancelled" as const, message: "Generation cancelled", retryable: false } }; } };
+  await createCompactionHook({ maxInputTokens: 1_000, model }).beforeRun!(context);
+  expect(context.entries().some(entry => entry.type === "summary")).toBe(false);
+});

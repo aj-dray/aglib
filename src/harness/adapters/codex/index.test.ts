@@ -12,6 +12,8 @@ import type { Agent } from "../../../agent.js";
 import type { Store } from "../../../store/store.js";
 import type { JsonValue } from "../../../json.js";
 import { TRANSCRIPT_CHARS } from "../vendor.js";
+import { createCompactionHook } from "../native/compaction.js";
+import { createFakeModel } from "../../../model/adapters/fake/index.js";
 import { codexAccount, createCodexHarness, signInToCodex, type CodexConnection, type CodexHarnessOptions } from "./index.js";
 
 type Step = { say?: string; call?: { tool: string; arguments: JsonValue }; item?: string; connector?: { server: string; tool: string; result: string }; fail?: string };
@@ -155,6 +157,23 @@ test("a new thread for a long conversation opens with its most recent part, insi
   expect(opened).toContain("earlier messages are not shown]");
   expect(opened).toContain(`turn ${turns - 1} `);
   expect(opened).not.toContain("turn 0 ");
+  expect(opened.endsWith("latest")).toBe(true);
+});
+
+test("with compaction, a new thread for a long conversation opens with its checkpoint and what followed", async () => {
+  const server = fakeServer(() => [{ say: "ok" }]);
+  const store = createSqliteStore({ database: new Database(":memory:") });
+  const compacted = (tools = [ledger]): Agent => ({ ...agent(server.connect, tools), hooks: [createCompactionHook({
+    maxInputTokens: 50_000, model: createFakeModel(Array.from({ length: 40 }, () => ({ text: "## Checkpoint\nThe ledger was discussed at length." }))),
+  })] });
+  for (let turn = 0; turn < 40; turn += 1) await runAgent({ agent: compacted(), store, sessionId: "s", input: `turn ${turn} ${"x".repeat(60_000)}` }).result;
+  const other = defineTool({ name: "read_other", description: "Another.", schema: z.object({}), execute: () => ({ content: "" }) });
+  const result = await runAgent({ agent: compacted([ledger, other]), store, sessionId: "s", input: "latest" }).result;
+  expect(result.status).toBe("completed");
+  const opened = (server.sent.filter((request) => request.method === "turn/start").at(-1)!.params as { input: { text: string }[] }).input[0]!.text;
+  expect(opened.length).toBeLessThan(50_000 * 4);
+  expect(opened).toContain("<summary>\n## Checkpoint");
+  expect(opened).not.toContain("are not shown]");
   expect(opened.endsWith("latest")).toBe(true);
 });
 

@@ -95,12 +95,12 @@ function earlier(messages: readonly Message[], current: number): Message[] {
 
 const RESULT_CHARS = 4_000;
 /**
- * The most of a conversation a new vendor session is opened with. A vendor
- * refuses an input past a fixed size (Codex at 1,048,576 characters), and the
- * model has to fit it in its window with room to work, so the transcript keeps
- * what is most recent and says how much came before.
+ * The most a new vendor session is opened with: under the smallest input a
+ * vendor accepts (Codex refuses one past 1,048,576 characters). A log kept
+ * inside a compaction budget never reaches it; one that is not keeps what is
+ * most recent rather than failing every run from then on.
  */
-export const TRANSCRIPT_CHARS = 200_000;
+export const TRANSCRIPT_CHARS = 900_000;
 
 /** A readable transcript. Tool output is cut, because the next turns can read again what matters. */
 export function transcriptText(messages: readonly Message[], maxChars = TRANSCRIPT_CHARS): string {
