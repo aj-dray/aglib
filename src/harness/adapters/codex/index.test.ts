@@ -11,6 +11,7 @@ import { textOf } from "../../../content.js";
 import type { Agent } from "../../../agent.js";
 import type { Store } from "../../../store/store.js";
 import type { JsonValue } from "../../../json.js";
+import { TRANSCRIPT_CHARS } from "../vendor.js";
 import { codexAccount, createCodexHarness, signInToCodex, type CodexConnection, type CodexHarnessOptions } from "./index.js";
 
 type Step = { say?: string; call?: { tool: string; arguments: JsonValue }; item?: string; connector?: { server: string; tool: string; result: string }; fail?: string };
@@ -138,6 +139,23 @@ test("the next activation resumes the thread with only what is new; a changed to
   const opened = server.sent.filter((request) => request.method === "turn/start").at(-1)!.params as { input: { text: string }[] };
   expect(opened.input[0]!.text).toContain("<conversation-so-far>");
   expect(opened.input[0]!.text.endsWith("three")).toBe(true);
+});
+
+test("a new thread for a long conversation opens with its most recent part, inside what Codex accepts", async () => {
+  const server = fakeServer(() => [{ say: "ok" }]);
+  const store = createSqliteStore({ database: new Database(":memory:") });
+  const turns = 40;
+  for (let turn = 0; turn < turns; turn += 1) await runAgent({ agent: agent(server.connect), store, sessionId: "s", input: `turn ${turn} ${"x".repeat(60_000)}` }).result;
+  server.threads.clear();
+  const result = await runAgent({ agent: agent(server.connect), store, sessionId: "s", input: "latest" }).result;
+  expect(result.status).toBe("completed");
+  const opened = (server.sent.filter((request) => request.method === "turn/start").at(-1)!.params as { input: { text: string }[] }).input[0]!.text;
+  expect(opened.length).toBeLessThan(1_048_576);
+  expect(opened.length).toBeLessThanOrEqual(TRANSCRIPT_CHARS + 200);
+  expect(opened).toContain("earlier messages are not shown]");
+  expect(opened).toContain(`turn ${turns - 1} `);
+  expect(opened).not.toContain("turn 0 ");
+  expect(opened.endsWith("latest")).toBe(true);
 });
 
 test("a thread Codex no longer has starts again from the transcript", async () => {

@@ -48,7 +48,7 @@ Read them yourself; they move. As of this writing:
 | The account's connectors | **off unless asked for** (`--connectors`). On, the model may also use the connectors the signed-in Claude or ChatGPT account has — Slack, Notion — which run in the vendor's cloud rather than through our executor; each call is recorded as a note, not a tool call, so a model that takes the session over can read it without needing the tool. Off, Claude Code does not even fetch them, and Codex's apps stay disabled |
 | The vendor process's environment | **built, not inherited**: its credential and its state directory, nothing else the host holds |
 | Context | **theirs**. Compaction is theirs too |
-| Continuing a conversation | the vendor's session, named on the log's last assistant entry. If another model has spoken since, or the vendor has lost the session, a new one opens with the conversation so far as a transcript |
+| Continuing a conversation | the vendor's session, named on the log's last assistant entry. If another model has spoken since, or the vendor has lost the session, a new one opens with the conversation so far as a transcript, its most recent 200,000 characters when it is longer |
 | An interrupted turn | over — `recovery: "none"` |
 | Spend | token counts on the final entry; the cost Claude Code computes from API list prices is not recorded, because a plan was not charged it |
 | Input to a running turn | folded in after a tool result, as in our loop: a queued message (Claude Code) or `turn/steer` (Codex) |

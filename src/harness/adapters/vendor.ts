@@ -45,7 +45,8 @@ export function toolFingerprint(context: HarnessContext): string {
  * conversation and resuming it would answer from a past that is not the log's.
  * Then the session starts fresh, opened with the conversation so far rendered
  * as text: the vendor cannot be handed our messages as its own, and a summary
- * of them is the honest substitute. `fresh` asks for that start whatever the
+ * of them is the honest substitute. A long conversation is opened with its
+ * most recent part (`TRANSCRIPT_CHARS`). `fresh` asks for that start whatever the
  * log says, for a session the log names and the vendor no longer has; a
  * `fingerprint` that differs from the recorded one asks for it too.
  */
@@ -93,21 +94,43 @@ function earlier(messages: readonly Message[], current: number): Message[] {
 }
 
 const RESULT_CHARS = 4_000;
+/**
+ * The most of a conversation a new vendor session is opened with. A vendor
+ * refuses an input past a fixed size (Codex at 1,048,576 characters), and the
+ * model has to fit it in its window with room to work, so the transcript keeps
+ * what is most recent and says how much came before.
+ */
+export const TRANSCRIPT_CHARS = 200_000;
 
 /** A readable transcript. Tool output is cut, because the next turns can read again what matters. */
-export function transcriptText(messages: readonly Message[]): string {
-  return messages.map((message) => {
-    if (message.role === "user") return `[user]\n${described(message.content)}`;
-    if (message.role === "assistant") {
-      const calls = (message.calls ?? []).map((call) => `→ ${call.name}(${call.arguments})`);
-      return [`[assistant]`, textOf(message.content), ...calls].filter(Boolean).join("\n");
+export function transcriptText(messages: readonly Message[], maxChars = TRANSCRIPT_CHARS): string {
+  const texts = messages.map(messageText).filter(Boolean);
+  const kept: string[] = [];
+  let room = maxChars;
+  for (let index = texts.length - 1; index >= 0; index -= 1) {
+    const text = texts[index]!;
+    if (text.length > room) {
+      if (!kept.length) kept.unshift(`${text.slice(0, room)}…`);
+      break;
     }
-    if (message.role === "tool") {
-      const text = described(message.content);
-      return `[tool result${message.isError ? ", error" : ""}]\n${text.length > RESULT_CHARS ? `${text.slice(0, RESULT_CHARS)}…` : text}`;
-    }
-    return "";
-  }).filter(Boolean).join("\n\n");
+    kept.unshift(text);
+    room -= text.length + 2;
+  }
+  const omitted = texts.length - kept.length;
+  return [...(omitted ? [`[${omitted} earlier ${omitted === 1 ? "message is" : "messages are"} not shown]`] : []), ...kept].join("\n\n");
+}
+
+function messageText(message: Message): string {
+  if (message.role === "user") return `[user]\n${described(message.content)}`;
+  if (message.role === "assistant") {
+    const calls = (message.calls ?? []).map((call) => `→ ${call.name}(${call.arguments})`);
+    return [`[assistant]`, textOf(message.content), ...calls].filter(Boolean).join("\n");
+  }
+  if (message.role === "tool") {
+    const text = described(message.content);
+    return `[tool result${message.isError ? ", error" : ""}]\n${text.length > RESULT_CHARS ? `${text.slice(0, RESULT_CHARS)}…` : text}`;
+  }
+  return "";
 }
 
 /** Text, with media named rather than dropped silently. */
