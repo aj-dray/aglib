@@ -52,11 +52,13 @@ The turn context is projected as a system message after the conversation, and ea
 
 ## Keeping a long conversation in budget
 
-`createCompactionHook` in `Agent.hooks` folds older turns into a summary before a model call once the estimated request
+`createCompactionHook` in `Agent.hooks` folds older turns into a summary when a run starts and before each model call, once the estimated request
 passes `maxInputTokens`. The cut lands on a **drained** boundary — a point where every call an
 assistant turn asked for has its result — so a call is never separated from its result, and a run
 that has been calling tools for an hour without stopping has somewhere to cut like any other.
 Nothing is deleted: the latest summary replaces an older prefix in model context and appears before the retained chronological tail. The cut keeps about 20,000 estimated recent tokens (or 40% of a smaller budget), rather than a fraction of bookkeeping entries. A single oversized exchange can be summarized whole; calls and results are never separated. Repeated compaction incorporates the previous summary once, alongside newly folded messages.
+
+A harness that owns its loop exposes no model call, so its log is folded only when a run starts. That is what bounds the transcript a new vendor session is opened with; the vendor's own context stays the vendor's to compact, and the provider's usage describes that context, so the log's size there is estimated. A backlog longer than one request can hold is folded in parts, oldest first, each checkpoint committed before the next part is read, so a fold that fails part way keeps what it finished.
 
 `maxInputTokens` is the application's budget rather than a provider fact, and it belongs below the
 input window of the model that answers with room for the turn after the fold. The summary is written
