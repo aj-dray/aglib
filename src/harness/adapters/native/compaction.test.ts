@@ -364,3 +364,15 @@ test("a fold that fails part way keeps the parts it finished and fails the run",
   await Promise.resolve();
   expect(context.entries().filter(entry => entry.type === "summary")).toHaveLength(1);
 });
+
+test("a fold cancelled with its run does not turn the cancellation into a failure", async () => {
+  const controller = new AbortController();
+  const context = { ...contextFor(log(
+    { type: "run.started", runId: "r0", input: "question" },
+    { type: "assistant", runId: "r0", content: "evidence ".repeat(1_000) },
+    { type: "run.started", runId: "r", input: "the newest question" },
+  )), signal: controller.signal };
+  const model: Model = { id: "cancelled", async *generate() { controller.abort(); return { ok: false as const, error: { code: "cancelled" as const, message: "Generation cancelled", retryable: false } }; } };
+  await createCompactionHook({ maxInputTokens: 1_000, model }).beforeRun!(context);
+  expect(context.entries().some(entry => entry.type === "summary")).toBe(false);
+});

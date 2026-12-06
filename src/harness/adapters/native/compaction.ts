@@ -221,7 +221,8 @@ export function createCompactionHook(options: {
     name: "compaction",
     async beforeRun(context) {
       const failure = await compact(context, current => estimateTokens(current.history()) + schemaTokens(current));
-      if (failure) throw Error(failure.message);
+      // A cancelled fold is a cancelled run, which the run reports itself.
+      if (failure && !context.signal.aborted) throw Error(failure.message);
     },
     beforeModel: context => compact(context, inputTokens),
   };
