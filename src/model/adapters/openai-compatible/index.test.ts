@@ -259,6 +259,51 @@ test("an explicitly empty reasoning-details block survives as provider state", a
   expect((sent[1]!["messages"] as Record<string, unknown>[])[0]!["reasoning_details"]).toEqual([]);
 });
 
+test("fields a provider adds to a tool call return on that call, and only on its own wire", async () => {
+  const sent: Record<string, unknown>[] = [];
+  const signature = { google: { thought_signature: "sig-a" } };
+  const responses = [
+    streamed(
+      { choices: [{ delta: { tool_calls: [
+        { index: 0, id: "call-1", type: "function", extra_content: signature, function: { name: "read", arguments: "{\"a\"" } },
+      ] } }] },
+      { choices: [{ finish_reason: "tool_calls", delta: { tool_calls: [
+        { index: 0, function: { arguments: ":1}" } },
+        { index: 1, id: "call-2", type: "function", function: { name: "read", arguments: "{}" } },
+      ] } }] },
+    ),
+    answered(),
+  ];
+  const fetch = (async (_url: string, init: RequestInit) => {
+    sent.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+    return new Response(responses.shift()!, { status: 200 });
+  }) as unknown as typeof globalThis.fetch;
+  const options = { apiKey: "k", baseUrl: "https://example.test/v1", model: "acme/one" };
+  const first = await collect(createOpenAiCompatibleModel({ ...options, fetch }).generate({ messages: conversation }));
+  expect(first.ok).toBe(true);
+  if (!first.ok) return;
+  expect(first.value.message.calls).toEqual([
+    { callId: "call-1", name: "read", arguments: "{\"a\":1}" },
+    { callId: "call-2", name: "read", arguments: "{}" },
+  ]);
+
+  const history: Message[] = [
+    { role: "assistant", ...first.value.message, providerState: first.value.providerState },
+    { role: "tool", callId: "call-1", content: "1" },
+    { role: "tool", callId: "call-2", content: "2" },
+  ];
+  await collect(createOpenAiCompatibleModel({ ...options, fetch }).generate({ messages: history }));
+  expect((sent[1]!["messages"] as Record<string, unknown>[])[0]!["tool_calls"]).toEqual([
+    { id: "call-1", type: "function", extra_content: signature, function: { name: "read", arguments: "{\"a\":1}" } },
+    { id: "call-2", type: "function", function: { name: "read", arguments: "{}" } },
+  ]);
+
+  const foreign = capturing();
+  await collect(createOpenAiCompatibleModel({ ...options, baseUrl: "https://other.test/v1", fetch: foreign.fetch })
+    .generate({ messages: history }));
+  expect(JSON.stringify(foreign.sent[0]!.body)).not.toContain("sig-a");
+});
+
 test("tool images and files reach the model after all parallel replies with their call association", async () => {
   const { fetch, sent } = capturing();
   const model = createOpenRouterModel({ apiKey: "k", model: "acme/one", fetch });

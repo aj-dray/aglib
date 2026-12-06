@@ -55,7 +55,8 @@ harness nothing of stores.
 | `harness` | How does one activation reason and act? One fact: can it resume from history. |
 
 Some provider responses carry continuation state that must accompany an assistant turn on the next
-request: signed thinking blocks, encrypted reasoning, or another wire-native item. The model adapter
+request: signed thinking blocks, encrypted reasoning, a field a provider adds to a tool call, or
+another wire-native item. The model adapter
 keeps those values verbatim as `providerState` on the assistant entry, tagged by the provider wire
 that produced them. The projection carries the state beside the message, and only an adapter with
 the matching tag puts it back on its wire. It is neither assistant content nor a reasoning delta, so

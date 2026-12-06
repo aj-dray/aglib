@@ -89,7 +89,7 @@ export function createOpenAiCompatibleModel(options: OpenAiCompatibleOptions): M
       if (!response.body) return err({ code: "provider", message: "No response body", retryable: true });
 
       const text: string[] = [];
-      const calls = new Map<number, { callId: string; name: string; arguments: string }>();
+      const calls = new Map<number, { callId: string; name: string; arguments: string; extensions: Record<string, JsonValue> }>();
       let finish: ModelResponse["finishReason"] = "stop";
       let usage: Usage = {};
       let model: string | undefined;
@@ -135,8 +135,11 @@ export function createOpenAiCompatibleModel(options: OpenAiCompatibleOptions): M
               callId: fragment.id ?? `call_${fragment.index}`,
               name: fragment.function?.name ?? "",
               arguments: "",
+              extensions: {},
             };
             if (fragment.id) existing.callId = fragment.id;
+            const { index: _index, id: _id, type: _type, function: _function, ...extensions } = fragment;
+            Object.assign(existing.extensions, extensions);
             if (fragment.function?.name) existing.name = fragment.function.name;
             if (fragment.function?.arguments) {
               existing.arguments += fragment.function.arguments;
@@ -152,7 +155,10 @@ export function createOpenAiCompatibleModel(options: OpenAiCompatibleOptions): M
       const collected: ToolCall[] = [...calls.values()]
         .map((call) => ({ callId: call.callId, name: call.name, arguments: call.arguments || "{}" }));
 
-      const state = reasoningState(reasoningDetails, sawReasoningDetails, reasoning, reasoningContent);
+      const state = [
+        ...reasoningState(reasoningDetails, sawReasoningDetails, reasoning, reasoningContent),
+        ...toolCallState([...calls.values()]),
+      ];
       return ok({
         message: { content: text.join(""), ...(collected.length ? { calls: collected } : {}) },
         finishReason: collected.length && finish === "stop" ? "tool-calls" : finish,
@@ -303,6 +309,7 @@ function encodeMessage(message: Message, provider: string): Record<string, unkno
     return { role: "tool", tool_call_id: message.callId, content: textOf(message.content) };
   }
   if (message.role === "assistant") {
+    const extensions = decodeToolCallState(message, provider);
     return {
       role: "assistant",
       content: textOf(message.content) || null,
@@ -310,6 +317,7 @@ function encodeMessage(message: Message, provider: string): Record<string, unkno
       ...(message.calls?.length
         ? {
             tool_calls: message.calls.map((call) => ({
+              ...extensions.get(call.callId),
               id: call.callId, type: "function",
               function: { name: call.name, arguments: call.arguments },
             })),
@@ -365,6 +373,34 @@ function decodeReasoningState(message: Extract<Message, { role: "assistant" }>, 
     }
   }
   return state;
+}
+
+/**
+ * Fields a provider adds to a tool call beyond the wire's own, kept by call id.
+ * Gemini signs each call this way, under `extra_content`, and refuses the next
+ * request if the signature does not come back on the call it was issued for.
+ */
+function toolCallState(
+  calls: readonly { callId: string; extensions: Readonly<Record<string, JsonValue>> }[],
+): JsonValue[] {
+  const extended = calls.filter((call) => Object.keys(call.extensions).length);
+  return extended.length ? [{ tool_calls: extended.map((call) => ({ ...call.extensions, id: call.callId })) }] : [];
+}
+
+function decodeToolCallState(
+  message: Extract<Message, { role: "assistant" }>, provider: string,
+): ReadonlyMap<string, Readonly<Record<string, JsonValue>>> {
+  const extensions = new Map<string, Readonly<Record<string, JsonValue>>>();
+  if (message.providerState?.provider !== provider) return extensions;
+  for (const item of message.providerState.items) {
+    const calls = record(item)?.["tool_calls"];
+    if (!Array.isArray(calls)) continue;
+    for (const call of calls) {
+      const fields = record(call);
+      if (typeof fields?.["id"] === "string") extensions.set(fields["id"], fields);
+    }
+  }
+  return extensions;
 }
 
 /** Rebuild the complete blocks OpenRouter's chat stream fragments by type. */
@@ -538,7 +574,9 @@ interface ChatFrame {
       reasoning?: string;
       reasoning_content?: string;
       reasoning_details?: readonly JsonValue[];
-      tool_calls?: readonly { index: number; id?: string; function?: { name?: string; arguments?: string } }[];
+      tool_calls?: readonly ({
+        index: number; id?: string; type?: string; function?: { name?: string; arguments?: string };
+      } & Record<string, JsonValue | undefined>)[];
     };
   }[];
 }
