@@ -233,7 +233,7 @@ export function createToolRunner(context: HarnessContext) {
 export function addUsage(a: Usage | undefined, b: Usage): Usage {
   if (!a) return { ...b };
   const out: Usage = { ...a };
-  for (const key of ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "costUsd"] as const) {
+  for (const key of ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "cacheWrite1hTokens", "costUsd"] as const) {
     if (b[key] !== undefined) out[key] = (out[key] ?? 0) + b[key];
   }
   return out;

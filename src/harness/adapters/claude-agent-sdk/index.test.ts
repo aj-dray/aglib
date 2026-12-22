@@ -9,6 +9,7 @@ import { textOf } from "../../../content.js";
 import type { Agent } from "../../../agent.js";
 import type { Store } from "../../../store/store.js";
 import { createClaudeAgentSdkHarness, type ClaudeAgentSdkHarnessOptions } from "./index.js";
+import { addUsage } from "../vendor.js";
 
 /**
  * The SDK's `query`, scripted. It reads the prompt stream like the real one,
@@ -111,6 +112,21 @@ test("our tools run through the executor and the log, and the session is recorde
   // Tokens are recorded; the SDK's computed cost is not a cost anyone was charged.
   expect(log[4]).toMatchObject({ providerState: { provider: "claude-agent-sdk", items: [{ session: "sess-new" }] }, usage: { inputTokens: 10, outputTokens: 3, cacheReadTokens: 5 } });
   expect((log[4] as { usage?: { costUsd?: number } }).usage?.costUsd).toBeUndefined();
+});
+
+test("cache writes kept for an hour are recorded inside the write count, on the entry and the run", async () => {
+  const query = ((input: { prompt: AsyncIterable<{ uuid: string }> }) => (async function* () {
+    for await (const message of input.prompt) {
+      yield { type: "assistant", parent_tool_use_id: null, session_id: "s1", message: { model: "claude-test", content: [{ type: "text", text: "Done." }] } } as unknown as SDKMessage;
+      yield { type: "result", subtype: "success", session_id: "s1", user_message_uuid: message.uuid, usage: { input_tokens: 10, output_tokens: 3, cache_creation_input_tokens: 100, cache_creation: { ephemeral_5m_input_tokens: 40, ephemeral_1h_input_tokens: 60 } } } as unknown as SDKMessage;
+      return;
+    }
+  })()) as unknown as NonNullable<ClaudeAgentSdkHarnessOptions["query"]>;
+  const store = createSqliteStore({ database: new Database(":memory:") });
+  const usage = { inputTokens: 10, outputTokens: 3, cacheWriteTokens: 100, cacheWrite1hTokens: 60 };
+  expect((await runAgent({ agent: agent(query), store, sessionId: "s", input: "go" }).result).usage).toEqual(usage);
+  expect((await entries(store)).find((entry) => entry.type === "assistant")).toMatchObject({ usage });
+  expect(addUsage(usage, usage)).toEqual({ inputTokens: 20, outputTokens: 6, cacheWriteTokens: 200, cacheWrite1hTokens: 120 });
 });
 
 test("the next activation resumes the session and sends only what is new", async () => {
