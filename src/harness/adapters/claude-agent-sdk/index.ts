@@ -132,7 +132,12 @@ async function runTurn(options: ClaudeAgentSdkHarnessOptions, context: HarnessCo
       options: {
         model: options.model,
         ...(options.effort ? { effort: options.effort } : {}),
-        systemPrompt: [textOf(context.instructions), ...(context.context?.run ? [context.context.run] : [])],
+        // The SDK otherwise reuses the first run's prompt even when a resume supplies new text.
+        systemPrompt: {
+          type: "custom",
+          prompt: [textOf(context.instructions), ...(context.context?.run ? [context.context.run] : [])],
+          snapshot: false,
+        },
         tools: [],
         mcpServers: { [server]: createSdkMcpServer({ name: server, version: "1", alwaysLoad: true, tools }) },
         allowedTools: tools.map((tool) => `mcp__${server}__${tool.name}`),

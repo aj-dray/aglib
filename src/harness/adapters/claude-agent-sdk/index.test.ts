@@ -100,7 +100,7 @@ test("our tools run through the executor and the log, and the session is recorde
   // Nothing of Claude Code's own: no built-in tools, our instructions as the system prompt.
   expect(seen.options?.["tools"]).toEqual([]);
   expect(seen.options?.["allowedTools"]).toEqual(["mcp__tools__read_ledger"]);
-  expect(seen.options?.["systemPrompt"]).toEqual(["Answer from the ledger."]);
+  expect(seen.options?.["systemPrompt"]).toEqual({ type: "custom", prompt: ["Answer from the ledger."], snapshot: false });
   expect(seen.options?.["settingSources"]).toEqual([]);
   // The account's connectors are not even fetched unless asked for.
   expect(seen.options?.["settings"]).toEqual({ disableClaudeAiConnectors: true });
@@ -133,11 +133,12 @@ test("cache writes kept for an hour are recorded inside the write count, on the 
 
 test("the next activation resumes the session and sends only what is new", async () => {
   const store = createSqliteStore({ database: new Database(":memory:") });
-  await runAgent({ agent: agent(fakeQuery(() => [{ say: "First." }])), store, sessionId: "s", input: "one" }).result;
+  await runAgent({ agent: agent(fakeQuery(() => [{ say: "First." }])), store, sessionId: "s", input: "one", context: { run: "Pinned: January" } }).result;
   const seen = { prompts: [] as unknown[] } as { options?: Record<string, unknown>; prompts: unknown[] };
-  const result = await runAgent({ agent: agent(fakeQuery(() => [{ say: "Second." }], seen)), store, sessionId: "s", input: "two" }).result;
+  const result = await runAgent({ agent: agent(fakeQuery(() => [{ say: "Second." }], seen)), store, sessionId: "s", input: "two", context: { run: "Pinned: February" } }).result;
   expect(result.status).toBe("completed");
   expect(seen.options?.["resume"]).toBe("sess-new");
+  expect(seen.options?.["systemPrompt"]).toEqual({ type: "custom", prompt: ["Answer from the ledger.", "Pinned: February"], snapshot: false });
   expect(seen.prompts).toEqual(["two"]);
 });
 
@@ -296,20 +297,24 @@ test.skipIf(!executable).each([{ connectors: false }, { connectors: true }, { co
       model: "claude-opus-5-5", cwd: home, executable: executable!, connectors,
       env: { ...(compact ? { CLAUDE_CODE_AUTO_COMPACT_WINDOW: "100000" } : {}), PATH: process.env["PATH"] ?? "", HOME: home, CLAUDE_CONFIG_DIR: `${home}/config`, ANTHROPIC_API_KEY: "sk-test", ANTHROPIC_BASE_URL: `http://127.0.0.1:${server.port}`, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" },
     });
-    const result = await runAgent({ agent: { id: "a", version: "1", instructions: "Answer from the ledger.", tools: [ledger], harness }, store, sessionId: "s", input: compact ? "evidence ".repeat(35_000) : "balance?" }).result;
+    const result = await runAgent({ agent: { id: "a", version: "1", instructions: "Answer from the ledger.", tools: [ledger], harness }, store, sessionId: "s", context: { run: "Pinned: January" }, input: compact ? "evidence ".repeat(35_000) : "balance?" }).result;
     expect(result.status).toBe("completed");
     if (result.status === "completed") expect(textOf(result.output)).toBe("It is 1250.");
     const offered = requests[0]!.tools!.map((tool) => tool.name).filter((name) => !name.startsWith("Deferred"));
     expect(offered).toEqual(["mcp__tools__read_ledger"]);
     expect(JSON.stringify(requests[0]!.system)).toContain("Answer from the ledger.");
+    expect(JSON.stringify(requests[0]!.system)).toContain("Pinned: January");
     const log = await entries(store);
     expect(log.filter(entry => entry.type === "tool.finished")).toHaveLength(compact ? 2 : 1);
     if (!compact) expect(log.map((entry) => entry.type)).toEqual(["run.started", "assistant", "tool.started", "tool.finished", "assistant", "run.finished"]);
     expect(log[3]).toMatchObject({ result: { content: "ops: 1250" } });
 
     // The next activation resumes the session the log names, from the config directory.
-    const again = await runAgent({ agent: { id: "a", version: "1", instructions: "Answer from the ledger.", tools: [ledger], harness }, store, sessionId: "s", input: "and again?" }).result;
+    const again = await runAgent({ agent: { id: "a", version: "1", instructions: "Answer from the ledger.", tools: [ledger], harness }, store, sessionId: "s", context: { run: "Pinned: February" }, input: "and again?" }).result;
     expect(again.status).toBe("completed");
+    const system = JSON.stringify(requests.at(-1)!.system);
+    expect(system).toContain("Pinned: February");
+    expect(system).not.toContain("Pinned: January");
     const resumed = JSON.stringify(requests.at(-1)!.messages);
     if (compact) {
       const original = JSON.stringify(requests[0]!.messages).length;
