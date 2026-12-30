@@ -143,6 +143,30 @@ test("the next activation resumes the thread with only what is new; a changed to
   expect(opened.input[0]!.text.endsWith("three")).toBe(true);
 });
 
+test("a native limit preserves Codex resumes across checkpoints and keeps recovery ready", async () => {
+  const server = fakeServer(() => [{ say: "Retained answer." }]);
+  const store = createSqliteStore({ database: new Database(":memory:") });
+  const harness = createCodexHarness({ model: "gpt-6", cwd: "/", env: {}, connect: server.connect, config: { model_auto_compact_token_limit: "360000" } });
+  const hooks = [createCompactionHook({ maxInputTokens: 1_000, model: createFakeModel([{ text: "## Checkpoint\nFolded ledger." }]) })];
+  const ask = (input: string) => runAgent({ agent: { ...agent(server.connect), harness, hooks }, store, sessionId: "s", input }).result;
+  await ask("old evidence ".repeat(230));
+  await ask("new evidence ".repeat(100));
+  expect((await entries(store)).filter(entry => entry.type === "summary")).toHaveLength(1);
+  expect(server.threads.size).toBe(1);
+  server.threads.clear();
+  expect((await ask("latest")).status).toBe("completed");
+  expect((await entries(store)).filter(entry => entry.type === "summary")).toHaveLength(1);
+  await ask("again");
+  const turns = server.sent.filter(request => request.method === "turn/start").map(request => (request.params as { input: { text: string }[] }).input[0]!.text);
+  expect(turns[1]).toBe("new evidence ".repeat(100));
+  expect(turns[2]).toContain("## Checkpoint");
+  expect(turns[2]).not.toContain("old evidence");
+  expect(turns[2]).toContain("new evidence");
+  expect(turns[2]!.match(/latest/g)).toHaveLength(1);
+  expect(turns[3]).toBe("again");
+  for (const args of server.argv) expect(args).toContain("model_auto_compact_token_limit=360000");
+});
+
 test("a new thread for a long conversation opens with its most recent part, inside what Codex accepts", async () => {
   const server = fakeServer(() => [{ say: "ok" }]);
   const store = createSqliteStore({ database: new Database(":memory:") });
@@ -167,6 +191,7 @@ test("with compaction, a new thread for a long conversation opens with its check
     maxInputTokens: 50_000, model: createFakeModel(Array.from({ length: 40 }, () => ({ text: "## Checkpoint\nThe ledger was discussed at length." }))),
   })] });
   for (let turn = 0; turn < 40; turn += 1) await runAgent({ agent: compacted(), store, sessionId: "s", input: `turn ${turn} ${"x".repeat(60_000)}` }).result;
+  expect(server.threads.size).toBeGreaterThan(1);
   const other = defineTool({ name: "read_other", description: "Another.", schema: z.object({}), execute: () => ({ content: "" }) });
   const result = await runAgent({ agent: compacted([ledger, other]), store, sessionId: "s", input: "latest" }).result;
   expect(result.status).toBe("completed");
@@ -254,17 +279,18 @@ test("signing in hands back the device code, and the account reads back", async 
  * because it needs the Codex binary.
  */
 const executable = process.env["CODEX_EXECUTABLE"];
-test.skipIf(!executable)("the binary offers the model our tools and nothing else, and runs a call through the log", async () => {
+test.skipIf(!executable).each([false, true])("Codex tools and resumption (native compaction %p)", async (compact) => {
   const requests: { tools?: { name?: string; type: string }[]; input: unknown[] }[] = [];
   const server = Bun.serve({ port: 0, async fetch(request) {
     if (!new URL(request.url).pathname.endsWith("/responses")) return Response.json({ data: [], models: [] });
     const body = await request.json() as { tools?: { name?: string; type: string }[]; input: unknown[]; model: string };
     requests.push(body);
-    const answered = JSON.stringify(body.input).includes("function_call_output");
+    const answered = compact ? requests.length > 1 : JSON.stringify(body.input).includes("function_call_output");
+    const input_tokens = compact && !answered ? 110_000 : 10;
     const item = answered
       ? { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text: "It is 1250.", annotations: [] }] }
       : { type: "function_call", id: "fc_1", call_id: "call_1", name: "read_ledger", arguments: '{"account":"ops"}', status: "completed" };
-    const response = { id: `resp_${requests.length}`, object: "response", status: "completed", model: body.model, output: [item], usage: { input_tokens: 10, input_tokens_details: { cached_tokens: 0 }, output_tokens: 5, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 15 } };
+    const response = { id: `resp_${requests.length}`, object: "response", status: "completed", model: body.model, output: [item], usage: { input_tokens, input_tokens_details: { cached_tokens: 0 }, output_tokens: 5, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: input_tokens + 5 } };
     const events = [{ type: "response.created", response: { ...response, status: "in_progress", output: [] } }, { type: "response.output_item.added", output_index: 0, item }, { type: "response.output_item.done", output_index: 0, item }, { type: "response.completed", response }];
     return new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
   } });
@@ -274,9 +300,9 @@ test.skipIf(!executable)("the binary offers the model our tools and nothing else
     const harness = createCodexHarness({
       model: "gpt-6", cwd: home, command: [executable!, "app-server"],
       env: { PATH: process.env["PATH"] ?? "", HOME: home, CODEX_HOME: home, FAKE_KEY: "x" },
-      config: { "model_providers.fake": `{name="fake",base_url="http://127.0.0.1:${server.port}/v1",wire_api="responses",env_key="FAKE_KEY"}`, model_provider: '"fake"' },
+      config: { ...(compact ? { model_auto_compact_token_limit: "100000" } : {}), "model_providers.fake": `{name="fake",base_url="http://127.0.0.1:${server.port}/v1",wire_api="responses",env_key="FAKE_KEY"}`, model_provider: '"fake"' },
     });
-    const result = await runAgent({ agent: { id: "a", version: "1", instructions: "Answer from the ledger.", tools: [ledger], harness }, store, sessionId: "s", input: "balance?" }).result;
+    const result = await runAgent({ agent: { id: "a", version: "1", instructions: "Answer from the ledger.", tools: [ledger], harness }, store, sessionId: "s", input: compact ? "evidence ".repeat(35_000) : "balance?" }).result;
     expect(result.status).toBe("completed");
     if (result.status === "completed") expect(textOf(result.output)).toBe("It is 1250.");
     expect(requests[0]!.tools!.map((tool) => tool.name ?? tool.type)).toEqual(["read_ledger"]);
@@ -285,7 +311,15 @@ test.skipIf(!executable)("the binary offers the model our tools and nothing else
 
     const again = await runAgent({ agent: { id: "a", version: "1", instructions: "Answer from the ledger.", tools: [ledger], harness }, store, sessionId: "s", input: "and again?" }).result;
     expect(again.status).toBe("completed");
-    expect(JSON.stringify(requests.at(-1)!.input)).toContain("balance?");
+    const resumed = JSON.stringify(requests.at(-1)!.input);
+    if (compact) {
+      const original = JSON.stringify(requests[0]!.input).length;
+      const continued = JSON.stringify(requests.at(-2)!.input);
+      expect(continued).toContain("It is 1250.");
+      expect(continued.length).toBeLessThan(original / 2);
+      expect(resumed.length).toBeLessThan(original / 2);
+      expect(resumed).toContain("and again?");
+    } else expect(resumed).toContain("balance?");
   } finally {
     server.stop(true);
     await rm(home, { recursive: true, force: true });

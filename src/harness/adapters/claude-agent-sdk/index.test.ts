@@ -2,6 +2,8 @@ import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { z } from "zod";
 import type { SDKMessage, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import { createFakeModel } from "../../../model/adapters/fake/index.js";
+import { createCompactionHook } from "../native/compaction.js";
 import { runAgent } from "../../../run.js";
 import { defineTool } from "../../../tools/tool.js";
 import { createSqliteStore } from "../../../store/adapters/sqlite.js";
@@ -139,6 +141,61 @@ test("the next activation resumes the session and sends only what is new", async
   expect(seen.prompts).toEqual(["two"]);
 });
 
+test("a new checkpoint opens Claude once from the folded log, then resumes only the new work", async () => {
+  const store = createSqliteStore({ database: new Database(":memory:") });
+  const seen: { options?: Record<string, unknown>; prompts: unknown[] } = { prompts: [] };
+  const query = fakeQuery(() => [{ say: "Retained answer." }], seen);
+  const hooks = [createCompactionHook({ maxInputTokens: 1_000, model: createFakeModel([{ text: "## Checkpoint\nFolded ledger." }]) })];
+  const ask = (input: string) => runAgent({ agent: { ...agent(query), hooks }, store, sessionId: "s", input }).result;
+  await ask("old evidence ".repeat(230));
+  await ask("new evidence ".repeat(100));
+  expect(seen.options?.["resume"]).toBeUndefined();
+  expect(seen.prompts[1]).toContain("## Checkpoint");
+  expect(seen.prompts[1]).toContain("Retained answer.");
+  expect(seen.prompts[1]).not.toContain("old evidence");
+  expect(String(seen.prompts[1]).match(/new evidence/g)).toHaveLength(100);
+  await ask("again");
+  expect(seen.options?.["resume"]).toBe("sess-new");
+  expect(seen.prompts[2]).toBe("again");
+});
+
+test("with a native limit Claude resumes across a recovery checkpoint", async () => {
+  const store = createSqliteStore({ database: new Database(":memory:") });
+  const seen: { options?: Record<string, unknown>; prompts: unknown[] } = { prompts: [] };
+  const query = fakeQuery(() => [{ say: "Retained answer." }], seen);
+  const harness = createClaudeAgentSdkHarness({ model: "opus", cwd: "/", env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: "360000" }, query });
+  const hooks = [createCompactionHook({ maxInputTokens: 1_000, model: createFakeModel([{ text: "## Checkpoint\nFolded ledger." }]) })];
+  const ask = (input: string) => runAgent({ agent: { ...agent(query), harness, hooks }, store, sessionId: "s", input }).result;
+  await ask("old evidence ".repeat(230));
+  await ask("new evidence ".repeat(100));
+  expect((await entries(store)).filter(entry => entry.type === "summary")).toHaveLength(1);
+  expect(seen.options?.["resume"]).toBe("sess-new");
+  expect(seen.prompts[1]).toBe("new evidence ".repeat(100));
+});
+
+test("a fresh session after a stop hook keeps the answered input in history and the hook input live", async () => {
+  const store = createSqliteStore({ database: new Database(":memory:") });
+  const seen = { prompts: [] as unknown[] };
+  const query = fakeQuery(() => seen.prompts.length === 2 ? [{ fail: "No conversation found" }] : [{ say: "Answer." }], seen);
+  const hooks = [{ name: "continue", beforeStop: () => ({ input: "follow-up" }) }];
+  const result = await runAgent({ agent: { ...agent(query), hooks }, store, sessionId: "s", input: "original" }).result;
+  expect(result.status).toBe("completed");
+  expect(seen.prompts).toHaveLength(3);
+  const fresh = String(seen.prompts[2]);
+  expect(fresh.match(/original/g)).toHaveLength(1);
+  expect(fresh.match(/follow-up/g)).toHaveLength(1);
+  expect(fresh.endsWith("follow-up")).toBe(true);
+});
+
+test("a missing-session diagnostic after a tool is not permission to replay it", async () => {
+  const store = createSqliteStore({ database: new Database(":memory:") });
+  await runAgent({ agent: agent(fakeQuery(() => [{ say: "First." }])), store, sessionId: "s", input: "one" }).result;
+  const query = fakeQuery(() => [{ call: { name: "read_ledger", args: { account: "ops" } } }, { fail: "No conversation found" }]);
+  const result = await runAgent({ agent: agent(query), store, sessionId: "s", input: "two" }).result;
+  expect(result.status).toBe("failed");
+  expect((await entries(store)).filter(entry => entry.type === "tool.finished")).toHaveLength(1);
+});
+
 test("after another model spoke, a fresh session opens with the conversation so far", async () => {
   const store = createSqliteStore({ database: new Database(":memory:") });
   await runAgent({ agent: agent(fakeQuery(() => [{ say: "First." }])), store, sessionId: "s", input: "one" }).result;
@@ -216,18 +273,20 @@ test("a vendor failure fails the run with what it said", async () => {
  * Opt-in, because it needs the platform binary the SDK ships separately.
  */
 const executable = process.env["CLAUDE_CODE_EXECUTABLE"];
-test.skipIf(!executable).each([false, true])("the binary offers the model our tools and nothing else, and runs a call through the log (connectors %p)", async (connectors) => {
+test.skipIf(!executable).each([{ connectors: false }, { connectors: true }, { connectors: false, compact: true }])("Claude Code tools and resumption: %j", async ({ connectors, compact }) => {
   const requests: { system?: unknown; tools?: { name: string }[]; messages: unknown[] }[] = [];
   const server = Bun.serve({ port: 0, async fetch(request) {
     if (!new URL(request.url).pathname.endsWith("/messages")) return Response.json({});
     const body = await request.json() as { system?: unknown; tools?: { name: string }[]; messages: unknown[]; model: string };
     requests.push(body);
-    const answered = JSON.stringify(body.messages).includes("tool_result");
+    // A high meter over two tool calls triggers the binary's own in-turn compaction.
+    const answered = compact ? requests.length > 2 : JSON.stringify(body.messages).includes("tool_result");
+    const input_tokens = compact && !answered ? 110_000 : 7;
     const blocks = answered
       ? [{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }, { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "It is 1250." } }, { type: "content_block_stop", index: 0 }]
-      : [{ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_1", name: "mcp__tools__read_ledger", input: {} } }, { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"account":"ops"}' } }, { type: "content_block_stop", index: 0 }];
-    const events = [{ type: "message_start", message: { id: "m", type: "message", role: "assistant", model: body.model, content: [], stop_reason: null, usage: { input_tokens: 7, output_tokens: 1 } } }, ...blocks,
-      { type: "message_delta", delta: { stop_reason: answered ? "end_turn" : "tool_use" }, usage: { output_tokens: 4 } }, { type: "message_stop" }];
+      : [{ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: `toolu_${requests.length}`, name: "mcp__tools__read_ledger", input: {} } }, { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"account":"ops"}' } }, { type: "content_block_stop", index: 0 }];
+    const events = [{ type: "message_start", message: { id: `m_${requests.length}`, type: "message", role: "assistant", model: body.model, content: [], stop_reason: null, usage: { input_tokens, output_tokens: 1 } } }, ...blocks,
+      { type: "message_delta", delta: { stop_reason: answered ? "end_turn" : "tool_use" }, usage: { input_tokens, output_tokens: 4 } }, { type: "message_stop" }];
     return new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
   } });
   const home = await import("node:fs/promises").then((fs) => fs.mkdtemp(`${(process.env["TMPDIR"] ?? "/tmp")}/aglib-claude-`));
@@ -235,22 +294,31 @@ test.skipIf(!executable).each([false, true])("the binary offers the model our to
     const store = createSqliteStore({ database: new Database(":memory:") });
     const harness = createClaudeAgentSdkHarness({
       model: "claude-opus-5-5", cwd: home, executable: executable!, connectors,
-      env: { PATH: process.env["PATH"] ?? "", HOME: home, CLAUDE_CONFIG_DIR: `${home}/config`, ANTHROPIC_API_KEY: "sk-test", ANTHROPIC_BASE_URL: `http://127.0.0.1:${server.port}`, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" },
+      env: { ...(compact ? { CLAUDE_CODE_AUTO_COMPACT_WINDOW: "100000" } : {}), PATH: process.env["PATH"] ?? "", HOME: home, CLAUDE_CONFIG_DIR: `${home}/config`, ANTHROPIC_API_KEY: "sk-test", ANTHROPIC_BASE_URL: `http://127.0.0.1:${server.port}`, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" },
     });
-    const result = await runAgent({ agent: { id: "a", version: "1", instructions: "Answer from the ledger.", tools: [ledger], harness }, store, sessionId: "s", input: "balance?" }).result;
+    const result = await runAgent({ agent: { id: "a", version: "1", instructions: "Answer from the ledger.", tools: [ledger], harness }, store, sessionId: "s", input: compact ? "evidence ".repeat(35_000) : "balance?" }).result;
     expect(result.status).toBe("completed");
     if (result.status === "completed") expect(textOf(result.output)).toBe("It is 1250.");
     const offered = requests[0]!.tools!.map((tool) => tool.name).filter((name) => !name.startsWith("Deferred"));
     expect(offered).toEqual(["mcp__tools__read_ledger"]);
     expect(JSON.stringify(requests[0]!.system)).toContain("Answer from the ledger.");
     const log = await entries(store);
-    expect(log.map((entry) => entry.type)).toEqual(["run.started", "assistant", "tool.started", "tool.finished", "assistant", "run.finished"]);
+    expect(log.filter(entry => entry.type === "tool.finished")).toHaveLength(compact ? 2 : 1);
+    if (!compact) expect(log.map((entry) => entry.type)).toEqual(["run.started", "assistant", "tool.started", "tool.finished", "assistant", "run.finished"]);
     expect(log[3]).toMatchObject({ result: { content: "ops: 1250" } });
 
     // The next activation resumes the session the log names, from the config directory.
     const again = await runAgent({ agent: { id: "a", version: "1", instructions: "Answer from the ledger.", tools: [ledger], harness }, store, sessionId: "s", input: "and again?" }).result;
     expect(again.status).toBe("completed");
-    expect(JSON.stringify(requests.at(-1)!.messages)).toContain("balance?");
+    const resumed = JSON.stringify(requests.at(-1)!.messages);
+    if (compact) {
+      const original = JSON.stringify(requests[0]!.messages).length;
+      const continued = JSON.stringify(requests.at(-2)!.messages);
+      expect(continued).toContain("It is 1250.");
+      expect(continued.length).toBeLessThan(original / 2);
+      expect(resumed.length).toBeLessThan(original / 2);
+      expect(resumed).toContain("and again?");
+    } else expect(resumed).toContain("balance?");
   } finally {
     server.stop(true);
     await import("node:fs/promises").then((fs) => fs.rm(home, { recursive: true, force: true }));
