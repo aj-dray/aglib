@@ -509,7 +509,7 @@ function openRunId(entries: readonly Stored[]): string | undefined {
 
 /** Token counts add; unknown stays unknown rather than becoming a zero. */
 function accumulate(total: Usage, turn: Usage): void {
-  for (const key of ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "costUsd"] as const) {
+  for (const key of ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "cacheWrite1hTokens", "costUsd"] as const) {
     if (turn[key] !== undefined) total[key] = (total[key] ?? 0) + turn[key]!;
   }
 }

@@ -269,11 +269,12 @@ function encodeResult(result: ToolResult): { content: ResultBlock[]; isError?: b
   return { content: content.length ? content : [{ type: "text", text: "" }], ...(result.isError ? { isError: true } : {}) };
 }
 
-function decodeUsage(raw: { input_tokens?: number | null; output_tokens?: number | null; cache_read_input_tokens?: number | null; cache_creation_input_tokens?: number | null } | undefined): Usage {
+function decodeUsage(raw: { input_tokens?: number | null; output_tokens?: number | null; cache_read_input_tokens?: number | null; cache_creation_input_tokens?: number | null; cache_creation?: { ephemeral_1h_input_tokens?: number | null } | null } | undefined): Usage {
   const usage: Usage = {};
   if (typeof raw?.input_tokens === "number") usage.inputTokens = raw.input_tokens;
   if (typeof raw?.output_tokens === "number") usage.outputTokens = raw.output_tokens;
   if (typeof raw?.cache_read_input_tokens === "number") usage.cacheReadTokens = raw.cache_read_input_tokens;
   if (typeof raw?.cache_creation_input_tokens === "number") usage.cacheWriteTokens = raw.cache_creation_input_tokens;
+  if (typeof raw?.cache_creation?.ephemeral_1h_input_tokens === "number") usage.cacheWrite1hTokens = raw.cache_creation.ephemeral_1h_input_tokens;
   return usage;
 }

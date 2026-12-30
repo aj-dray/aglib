@@ -48,7 +48,7 @@ export interface Usage {
    * Input tokens that were neither read from nor written to a cache.
    *
    * **The three input counts are disjoint.** The prompt's total size is
-   * `inputTokens + cacheReadTokens + cacheWriteTokens`; no field here is a
+   * `inputTokens + cacheReadTokens + cacheWriteTokens`; none of the three is a
    * subset of another, so a caller sums and never subtracts.
    *
    * The wires disagree about this and one of them has to be converted. What
@@ -70,6 +70,13 @@ export interface Usage {
   cacheReadTokens?: number;
   /** Input tokens written to a cache. Disjoint from `inputTokens`. */
   cacheWriteTokens?: number;
+  /**
+   * The part of `cacheWriteTokens` kept for an hour rather than five minutes,
+   * which costs more. Inside that count, not beside it, so the prompt's size
+   * stays the sum of three. Absent when the provider did not say, which is not
+   * the same as none.
+   */
+  cacheWrite1hTokens?: number;
   /**
    * What the provider said this generation cost, in US dollars. Reported,
    * never derived: no adapter computes this from a rate, and one whose wire
