@@ -17,6 +17,8 @@ export interface ClaudeAgentSdkHarnessOptions {
    * `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token` for a subscription, or
    * `ANTHROPIC_API_KEY` — with `PATH`, `HOME` and `CLAUDE_CONFIG_DIR`, which is
    * where the process keeps the sessions a later activation resumes.
+   * Set `CLAUDE_CODE_AUTO_COMPACT_WINDOW` to a decimal token count of at least
+   * 100000 to compact in Claude and resume across recovery checkpoints.
    */
   env: Readonly<Record<string, string>>;
   /** The process's working directory. It runs no tools of its own, so this only needs to exist. */
@@ -63,11 +65,13 @@ const server = "tools";
  * subscription that is not money anyone spent, so it is not recorded.
  */
 export function createClaudeAgentSdkHarness(options: ClaudeAgentSdkHarnessOptions): Harness {
+  const window = options.env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] ?? "";
+  const nativeLimit = !options.env["DISABLE_AUTO_COMPACT"] && /^\d+$/.test(window) && Number(window) >= 100_000;
   return {
     id: `${provider}:${options.model}`,
     recovery: "none",
     async run(context) {
-      const first = await runTurn(options, context, opening(context, provider));
+      const first = await runTurn(options, context, opening(context, provider, { nativeLimit }));
       // A session the log names but the process no longer has — a new machine, a
       // cleared config directory — is a fresh start from the transcript, once.
       if (first.status === "failed" && first.error.code === "session-missing") {
@@ -87,6 +91,8 @@ async function runTurn(options: ClaudeAgentSdkHarnessOptions, context: HarnessCo
   const connectorCalls = new Map<string, { name: string; input: unknown }>();
   const outstanding = new Set<string>();
   let session = start.resume ?? "";
+  // Never retry a missing-session diagnostic after the turn has begun work.
+  let worked = false;
   let served: string | undefined;
 
   const send = (content: Content) => {
@@ -100,6 +106,7 @@ async function runTurn(options: ClaudeAgentSdkHarnessOptions, context: HarnessCo
     description: spec.description,
     inputSchema: (z.fromJSONSchema(spec.parameters as never) as z.ZodObject).shape,
     handler: async (args: unknown) => {
+      worked = true;
       const callId = waiting.get(spec.name)?.shift() ?? `call_${crypto.randomUUID()}`;
       const result = await runner.run({ callId, name: spec.name, arguments: JSON.stringify(args ?? {}) });
       // The boundary the native loop drains at: a batch's results are in, and
@@ -154,6 +161,7 @@ async function runTurn(options: ClaudeAgentSdkHarnessOptions, context: HarnessCo
       if (message.session_id) session = message.session_id;
       if (message.type === "stream_event") { emitDelta(context, message.event); continue; }
       if (message.type === "assistant" && message.parent_tool_use_id === null) {
+        if (message.message.content.some(block => block.type === "tool_use")) worked = true;
         served = message.message.model;
         for (const block of message.message.content) {
           if (block.type === "text") runner.say(block.text);
@@ -181,7 +189,7 @@ async function runTurn(options: ClaudeAgentSdkHarnessOptions, context: HarnessCo
       if (message.subtype !== "success" || message.is_error) {
         inputs.close();
         const said = message.subtype === "success" ? message.result || "Claude Code reported an error." : message.errors.join("; ") || message.subtype;
-        if (start.resume && /no conversation found/i.test(said)) {
+        if (start.resume && !worked && /no conversation found/i.test(said)) {
           return { status: "failed", error: { code: "session-missing", message: said, retryable: true } };
         }
         return { status: "failed", error: { code: "provider", message: `Claude Code stopped: ${said}`, retryable: false } };
@@ -194,7 +202,7 @@ async function runTurn(options: ClaudeAgentSdkHarnessOptions, context: HarnessCo
     inputs.close();
     if (context.signal.aborted) return { status: "cancelled" };
     const message = said(error instanceof Error ? error.message : String(error));
-    if (start.resume && /no conversation found/i.test(message)) {
+    if (start.resume && !worked && /no conversation found/i.test(message)) {
       return { status: "failed", error: { code: "session-missing", message, retryable: true } };
     }
     return { status: "failed", error: { code: "provider", message, retryable: false } };

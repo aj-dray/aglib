@@ -17,7 +17,11 @@ export interface CodexProcess {
    * resumes; `PATH` and `HOME` it needs as any program does.
    */
   env: Readonly<Record<string, string>>;
-  /** Further `-c key=value` overrides, the value in TOML. */
+  /**
+   * Further `-c key=value` overrides, the value in TOML. A positive decimal
+   * `model_auto_compact_token_limit` lets Codex compact during a run and
+   * resumes the thread across recovery checkpoints.
+   */
   config?: Readonly<Record<string, string>>;
   /**
    * Leave Codex's apps on: the connectors on the signed-in ChatGPT account,
@@ -89,12 +93,14 @@ const ownItems = new Set(["commandExecution", "fileChange", "mcpToolCall", "coll
  * resumed only while the tool list is the one it was started with.
  */
 export function createCodexHarness(options: CodexHarnessOptions): Harness {
+  const limit = options.config?.["model_auto_compact_token_limit"] ?? "";
+  const nativeLimit = /^[1-9]\d*$/.test(limit);
   return {
     id: `${provider}:${options.model}`,
     recovery: "none",
     async run(context) {
       const fingerprint = toolFingerprint(context);
-      const first = await runTurn(options, context, opening(context, provider, { fingerprint }), fingerprint);
+      const first = await runTurn(options, context, opening(context, provider, { fingerprint, nativeLimit }), fingerprint);
       if (first.status === "failed" && first.error.code === "session-missing") {
         return runTurn(options, context, opening(context, provider, { fresh: true, fingerprint }), fingerprint);
       }

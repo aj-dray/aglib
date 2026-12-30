@@ -2,7 +2,7 @@ import type { HarnessContext } from "../harness.js";
 import type { Content, ContentPart } from "../../content.js";
 import { textOf } from "../../content.js";
 import type { Delivery, Entry, Stored, ToolCall, ToolResult, Usage } from "../../session/entry.js";
-import type { Message } from "../../session/messages.js";
+import { foldedThrough, type Message } from "../../session/messages.js";
 import type { JsonValue } from "../../json.js";
 
 /**
@@ -40,7 +40,9 @@ export function toolFingerprint(context: HarnessContext): string {
  * open it with.
  *
  * A session is resumed only when the latest assistant entry in the log was
- * written by this provider and names it. Any later assistant entry means
+ * written by this provider and names it. Without an explicit native limit,
+ * a subsequent checkpoint supersedes the old session even when the last answer is in
+ * the retained tail. Any later assistant entry means
  * another model spoke since, so the vendor's copy is missing part of the
  * conversation and resuming it would answer from a past that is not the log's.
  * Then the session starts fresh, opened with the conversation so far rendered
@@ -50,9 +52,9 @@ export function toolFingerprint(context: HarnessContext): string {
  * log says, for a session the log names and the vendor no longer has; a
  * `fingerprint` that differs from the recorded one asks for it too.
  */
-export function opening(context: HarnessContext, provider: string, options: { fresh?: boolean; fingerprint?: string } = {}): { resume?: string; prompt: Content } {
+export function opening(context: HarnessContext, provider: string, options: { fresh?: boolean; fingerprint?: string; nativeLimit?: boolean } = {}): { resume?: string; prompt: Content } {
   const entries = context.entries();
-  const last = entries.findLast((entry) => entry.type === "assistant");
+  const last = entries.findLast((entry) => entry.type === "assistant" || (!options.nativeLimit && entry.type === "summary"));
   const state = !options.fresh && last?.type === "assistant" && last.providerState?.provider === provider ? last.providerState.items[0] : undefined;
   const fields = state && typeof state === "object" && !Array.isArray(state) ? state as { readonly [key: string]: JsonValue } : {};
   const session = typeof fields["session"] === "string" && fields["fingerprint"] === options.fingerprint ? fields["session"] : undefined;
@@ -62,10 +64,15 @@ export function opening(context: HarnessContext, provider: string, options: { fr
       (entry.type === "run.started" || entry.type === "hook.input") && entry.seq > last!.seq);
     return { resume: session, prompt: join([...turn, ...since.map((entry) => entry.input)]) };
   }
-  const current = entries.filter((entry) => entry.type === "run.started" && entry.runId === context.runId);
-  const before = earlier(context.history(), current.length);
+  // After a stop hook asks for another turn, earlier inputs in this same
+  // run have already been answered. Only the unanswered suffix is live.
+  const answered = entries.findLast(entry => entry.type === "assistant")?.seq ?? 0;
+  const current = entries.filter((entry): entry is Stored<Extract<Entry, { type: "run.started" | "hook.input" }>> =>
+    (entry.type === "run.started" || entry.type === "hook.input") && entry.runId === context.runId && entry.seq > answered);
+  const cut = foldedThrough(entries);
+  const before = earlier(context.history(), current.filter(entry => entry.seq > cut).length);
   const transcript = before.length ? [`<conversation-so-far>\n${transcriptText(before)}\n</conversation-so-far>`] : [];
-  return { prompt: join([...transcript, ...turn, ...current.map((entry) => (entry as Extract<Entry, { type: "run.started" }>).input)]) };
+  return { prompt: join([...transcript, ...turn, ...current.map(entry => entry.input)]) };
 }
 
 /** Inputs folded into this run by `drain` that the vendor has not been shown yet. */

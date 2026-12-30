@@ -58,7 +58,11 @@ assistant turn asked for has its result — so a call is never separated from it
 that has been calling tools for an hour without stopping has somewhere to cut like any other.
 Nothing is deleted: the latest summary replaces an older prefix in model context and appears before the retained chronological tail. The cut keeps about 20,000 estimated recent tokens (or 40% of a smaller budget), rather than a fraction of bookkeeping entries. A single oversized exchange can be summarized whole; calls and results are never separated. Repeated compaction incorporates the previous summary once, alongside newly folded messages.
 
-A harness that owns its loop exposes no model call, so its log is folded only when a run starts. That is what bounds the transcript a new vendor session is opened with; the vendor's own context stays the vendor's to compact, and the provider's usage describes that context, so the log's size there is estimated. A backlog longer than one request can hold is folded in parts, oldest first, each checkpoint committed before the next part is read, so a fold that fails part way keeps what it finished.
+The log and a vendor session are separate copies. The hook folds the log at run start by estimate, not the vendor’s aggregate usage. Without an explicit native limit, a checkpoint written after the last answer supersedes the session: the next turn opens from the checkpoint and retained tail, then resumes the new session. This cannot limit calls inside a long run.
+
+For long tool loops, configure [Claude Code](https://code.claude.com/docs/en/model-config#set-the-auto-compact-window) with `env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: "360000", … }` (decimal tokens, at least 100000, auto-compaction enabled), or [Codex](https://developers.openai.com/codex/config-reference/) with `config: { model_auto_compact_token_limit: "360000" }`. These are native triggers, not hard caps. With these settings the adapters resume across log checkpoints: the vendor compacts its own conversation. The hook still pays for incremental recovery checkpoints, so losing a session or changing Codex tools does not put the whole history on the recovery path.
+
+A backlog longer than one request can hold is folded in parts, oldest first, each checkpoint committed before the next part is read, so a fold that fails part way keeps what it finished.
 
 `maxInputTokens` is the application's budget rather than a provider fact, and it belongs below the
 input window of the model that answers with room for the turn after the fold. The summary is written
